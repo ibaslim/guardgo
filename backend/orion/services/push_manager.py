@@ -34,7 +34,8 @@ def build_message(token, record):
                      "source_module": str(record.source_module or ""),
                      "action_url": str(record.action_url or ""),
                      "request_id": str(metadata.get("request_id") or ""),
-                     "assignment_id": str(metadata.get("assignment_id") or "")}}
+                     "assignment_id": str(metadata.get("assignment_id") or ""),
+                     "foreground": "1" if metadata.get("push_foreground") else ""}}
 
 
 class PushManager:

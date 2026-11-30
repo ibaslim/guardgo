@@ -1797,6 +1797,8 @@ async def test_shift_slot_attendance_flow_emits_notifications_after_confirmation
 
     titles = [str(item.get("title") or "") for item in tenant_notifications]
     assert "Guard arrived on site" in titles
+    arrived = next(item for item in tenant_notifications if item.get("title") == "Guard arrived on site")
+    assert arrived["metadata"]["push_foreground"] is True
     assert "Arrival confirmed" in titles
     assert realtime_events == [("guard-direct-1", "request-updated", {
         "request_id": str(request_record.id), "reason": "arrival_confirmed", "changed_fields": ["client_confirmed_at"],

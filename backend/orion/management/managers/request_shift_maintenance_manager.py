@@ -314,6 +314,7 @@ class request_shift_maintenance_manager:
                     "slot_id": slot_id,
                     "reminder_key": reminder_key,
                     "reminder_type": "client_arrival_confirmation_due",
+                    "push_foreground": True,
                 },
             )
             sent += 1

@@ -42,7 +42,7 @@ class Engine:
 def record(**kwargs):
     return SimpleNamespace(id="n1", recipient_user_id="u1", title="x" * 200, message="y" * 700,
                            source_module=kwargs.get("source_module"), action_url=None,
-                           metadata={"request_id": 3, "assignment_id": None})
+                           metadata=kwargs.get("metadata", {"request_id": 3, "assignment_id": None}))
 
 
 def setup(monkeypatch, engine, handler, token=""):
@@ -63,6 +63,13 @@ def test_message_contract():
     assert all(isinstance(value, str) for value in job["data"].values())
     assert len(job["title"]) == 120 and len(job["body"]) == 600
     assert job["title"].endswith("…")
+
+
+@pytest.mark.parametrize("metadata, expected", [({"push_foreground": True}, "1"), ({}, ""), (None, "")])
+def test_message_foreground(metadata, expected):
+    data = module.build_message("token", record(metadata=metadata))["data"]
+    assert data["foreground"] == expected
+    assert all(isinstance(value, str) for value in data.values())
 
 
 @pytest.mark.anyio

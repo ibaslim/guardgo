@@ -4462,7 +4462,7 @@ class RequestShiftManager:
             source_module="requests",
             action_url=f"/dashboard/requests?shift={shift_record.id}",
             action_label="Review shift",
-            metadata={"request_id": str(request_record.id), "shift_id": str(shift_record.id), "slot_id": str(slot_record.id)},
+            metadata={"request_id": str(request_record.id), "shift_id": str(shift_record.id), "slot_id": str(slot_record.id), "push_foreground": True},
         )
         return await self.get_shift_slot_by_id(slot_id=str(slot_record.id), current_user=current_user)
 
