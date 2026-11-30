@@ -38,7 +38,9 @@ from orion.services.mongo_manager.shared_model.db_request_model import (
     RequestWaveStatus,
     ShiftCoverageSourceType,
     ShiftInstanceRecord,
+    ShiftInstanceStatus,
     ShiftSlotRecord,
+    ShiftSlotStatus,
 )
 from orion.services.mongo_manager.shared_model.db_tenant_model import GuardOwnershipType, TenantType
 
@@ -181,6 +183,71 @@ def _make_request_record(**overrides):
 
 async def _async_return(value):
     return value
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("role,actor_label", [("client_admin", "the client"), ("ops_admin", "the platform")])
+async def test_cancellation_notifies_offer_recipients_and_rostered_guards(monkeypatch, role, actor_label):
+    manager = object.__new__(RequestManager)
+    record = _make_request_record(id="req-cancel")
+    offered = SimpleNamespace(id=ObjectId(), assignee_tenant_id="guard-offered", assignment_status=RequestAssignmentStatus.OFFERED)
+    accepted = SimpleNamespace(id=ObjectId(), assignee_tenant_id="provider", assignment_status=RequestAssignmentStatus.ACCEPTED)
+    shift = SimpleNamespace(id=ObjectId(), instance_status=ShiftInstanceStatus.STAFFED)
+    working_shift = SimpleNamespace(id=ObjectId(), instance_status=ShiftInstanceStatus.IN_PROGRESS)
+    slot = SimpleNamespace(assigned_guard_tenant_id="guard-rostered", slot_status=ShiftSlotStatus.ROSTERED, shift_instance_id=str(shift.id))
+    started = SimpleNamespace(assigned_guard_tenant_id="guard-working", slot_status=ShiftSlotStatus.IN_PROGRESS, shift_instance_id=str(working_shift.id))
+
+    class Engine(FakeEngine):
+        async def find(self, model, *_args):
+            return [slot, started] if model is ShiftSlotRecord else [shift, working_shift]
+
+    manager._engine = Engine()
+    manager._get_request_or_404 = lambda *_: _async_return(record)
+    manager._can_view_request = lambda *_: _async_return(True)
+    manager._assert_request_write_access = lambda *_: _async_return(None)
+    manager._get_assignments_for_request = lambda *_: _async_return([offered, accepted])
+    manager._get_waves_for_request = lambda *_: _async_return([])
+    manager._sync_request_runtime_state = lambda *_: _async_return(record)
+    manager._write_activity = lambda **_: _async_return(None)
+    sent = []
+
+    class Notifications:
+        async def create_for_tenant_admin_users(self, **kwargs):
+            sent.append(kwargs)
+
+    monkeypatch.setattr(NotificationManager, "get_instance", lambda: Notifications())
+    await manager.update_request_status(
+        "req-cancel", ClientRequestStatusUpdatePayload(request_status=RequestStatus.CANCELLED, reason="Cancelled by requester"),
+        SimpleNamespace(role=role),
+    )
+    assert offered.assignment_status == RequestAssignmentStatus.CANCELLED
+    assert accepted.assignment_status == RequestAssignmentStatus.CANCELLED
+    assert slot.slot_status == ShiftSlotStatus.CANCELLED
+    assert started.slot_status == ShiftSlotStatus.IN_PROGRESS
+    assert shift.instance_status == ShiftInstanceStatus.CANCELLED
+    assert shift.cancelled_by_role == role and shift.cancelled_at == record.cancelled_at
+    assert working_shift.instance_status == ShiftInstanceStatus.IN_PROGRESS
+    assert working_shift.cancelled_by_role == role
+    assert {item["tenant_id"] for item in sent} == {
+        "guard-offered", "provider", "guard-rostered", "guard-working", "tenant-1",
+    }
+    guard_notice = next(item for item in sent if item["tenant_id"] == "guard-rostered")
+    assert f"{actor_label} cancelled" in guard_notice["message"]
+    assert guard_notice["metadata"]["event_type"] == "request_cancelled"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [RequestAssignmentStatus.OFFERED, RequestAssignmentStatus.RECONFIRMATION_REQUIRED])
+async def test_cancelled_request_rejects_stale_offer_acceptance(status):
+    manager = object.__new__(RequestManager)
+    assignment = SimpleNamespace(assignee_tenant_id="guard-1", request_id="req-1", assignment_status=status)
+    manager._get_assignment_or_404 = lambda *_: _async_return(assignment)
+    manager._get_session_tenant = lambda *_: _async_return(SimpleNamespace(id="guard-1"))
+    manager._get_request_or_404 = lambda *_: _async_return(_make_request_record(request_status=RequestStatus.CANCELLED))
+    with pytest.raises(HTTPException) as exc:
+        await manager.update_job_status("assignment", RequestAssignmentStatusUpdatePayload(assignment_status=RequestAssignmentStatus.ACCEPTED), SimpleNamespace(role="guard_admin"))
+    assert exc.value.status_code == 409
+    assert assignment.assignment_status == status
 
 
 @pytest.mark.anyio
@@ -2523,6 +2590,93 @@ async def test_void_platform_payout_adjustment_marks_record_voided():
 
 
 @pytest.mark.anyio
+async def test_expired_request_can_rebroadcast_with_new_cutoff_without_reconfirming_coverage():
+    manager = object.__new__(RequestManager)
+    manager._engine = FakeEngine()
+    now = datetime.utcnow().replace(second=0, microsecond=0)
+    site = {
+        "site_name": "Client HQ", "site_manager_contact": "", "manager_email": "",
+        "google_maps_url": "", "site_source": "saved", "site_id": "site-1",
+        "site_address": {"street": "Main", "city": "Toronto", "province": "ON", "country": "CA", "postal_code": "", "latitude": 43.65, "longitude": -79.38},
+    }
+    record = _make_request_record(
+        timezone="UTC", request_status=RequestStatus.SUBMITTED,
+        staffing_status=RequestStaffingStatus.EXPIRED, lock_reason=RequestLockReason.REQUEST_EXPIRED,
+        expired_at=now - timedelta(minutes=10), request_expires_at=now - timedelta(minutes=10),
+        requested_start_at=now + timedelta(hours=4), requested_end_at=now + timedelta(hours=8),
+        site_snapshot=site, invoicing_snapshot={},
+    )
+    assignment = SimpleNamespace(assignment_scope=RequestAssignmentScope.REQUEST, assignment_status=RequestAssignmentStatus.ACCEPTED, slots_committed=1)
+    manager._get_request_or_404 = lambda *_: _async_return(record)
+    manager._can_view_request = lambda *_: _async_return(True)
+    manager._assert_request_write_access = lambda *_: _async_return(None)
+    manager._get_assignments_for_request = lambda *_: _async_return([assignment])
+    manager._refresh_request_finance_snapshot = lambda *_args, **_kwargs: _async_return(None)
+    manager._supersede_previous_waves = lambda *_: _async_return(None)
+    async def unexpected_reconfirmation(*_args):
+        raise AssertionError("Cutoff-only changes must not require guard reconfirmation")
+    manager._mark_assignments_reconfirmation_required = unexpected_reconfirmation
+    async def publish(updated_record, **kwargs):
+        assert updated_record.staffing_status == RequestStaffingStatus.PARTIALLY_FILLED
+        assert updated_record.lock_reason is None
+        assert updated_record.expired_at is None
+        assert kwargs["trigger"] == RequestWaveTrigger.PUBLISH_UPDATE
+        return {"message": "Request published"}
+    manager._publish_existing_request = publish
+
+    response = await manager.publish_request_update(
+        str(record.id),
+        RequestPublishUpdatePayload(
+            timezone="UTC", fulfillment_mode=record.fulfillment_mode,
+            site={key: site[key] for key in ("site_name", "site_address", "site_manager_contact", "manager_email", "google_maps_url")},
+            request_expires_at=now + timedelta(hours=1),
+        ),
+        SimpleNamespace(role="client_admin"),
+    )
+    assert response["message"] == "Request published"
+    assert record.request_expires_at == now + timedelta(hours=1)
+    assert record.site_snapshot["site_id"] == "site-1"
+    assert assignment.assignment_status == RequestAssignmentStatus.ACCEPTED
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cutoff_offset", [-1, 300])
+async def test_expired_request_rejects_invalid_new_cutoff(cutoff_offset):
+    manager = object.__new__(RequestManager)
+    now = datetime.utcnow().replace(second=0, microsecond=0)
+    record = _make_request_record(
+        timezone="UTC", staffing_status=RequestStaffingStatus.EXPIRED,
+        request_expires_at=now - timedelta(hours=1), requested_start_at=now + timedelta(hours=4),
+        requested_end_at=now + timedelta(hours=8),
+    )
+    manager._get_request_or_404 = lambda *_: _async_return(record)
+    manager._can_view_request = lambda *_: _async_return(True)
+    manager._assert_request_write_access = lambda *_: _async_return(None)
+    manager._sync_request_runtime_state = lambda *_: _async_return(record)
+    with pytest.raises(HTTPException) as exc:
+        await manager.publish_request_update(
+            str(record.id), RequestPublishUpdatePayload(request_expires_at=now + timedelta(minutes=cutoff_offset)),
+            SimpleNamespace(role="client_admin"),
+        )
+    assert exc.value.status_code == 400
+    assert record.staffing_status == RequestStaffingStatus.EXPIRED
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [RequestStatus.CANCELLED, RequestStatus.CLOSED])
+async def test_terminal_request_cannot_be_republished(status):
+    manager = object.__new__(RequestManager)
+    record = _make_request_record(timezone="UTC", request_status=status)
+    manager._get_request_or_404 = lambda *_: _async_return(record)
+    manager._can_view_request = lambda *_: _async_return(True)
+    manager._assert_request_write_access = lambda *_: _async_return(None)
+    manager._sync_request_runtime_state = lambda *_: _async_return(record)
+    with pytest.raises(HTTPException) as exc:
+        await manager.publish_request_update(str(record.id), RequestPublishUpdatePayload(), SimpleNamespace(role="client_admin"))
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.anyio
 async def test_publish_request_update_recalculates_finance_snapshot_for_invoice_changes():
     manager = object.__new__(RequestManager)
     manager._engine = FakeEngine()
@@ -4272,3 +4426,47 @@ def test_serialize_assignment_tolerates_legacy_missing_fields():
     assert serialized["assignment_origin"] == ""
     assert serialized["assigned_by_user_id"] == ""
     assert serialized["request"]["title"] == "Night Patrol"
+
+
+@pytest.mark.anyio
+async def test_client_can_delete_only_own_draft(monkeypatch):
+    manager = object.__new__(RequestManager)
+    manager._engine = FakeEngine()
+    manager._role_value = lambda _user: "client_admin"
+    manager._is_platform_write_role = lambda _role: False
+    record = _make_request_record(request_status=RequestStatus.DRAFT, client_tenant_id="tenant-1", deleted_at=None)
+    manager._get_request_or_404 = lambda *_: _async_return(record)
+    manager._get_session_tenant = lambda *_: _async_return(SimpleNamespace(id="tenant-1", tenant_type=TenantType.CLIENT))
+    manager._sync_request_runtime_state = lambda *_: _async_return(record)
+    manager._write_activity = lambda *_args, **_kwargs: _async_return(None)
+    class Notifications:
+        async def create_for_tenant_admin_users(self, **_kwargs):
+            pass
+    monkeypatch.setattr("orion.api.interactive.request_manager.request_manager.NotificationManager.get_instance", lambda: Notifications())
+    user = SimpleNamespace(id="user-1", username="client", role="client_admin")
+    payload = ClientRequestSoftDeletePayload(reason="No longer needed")
+    manager._get_session_tenant = lambda *_: _async_return(SimpleNamespace(id="other", tenant_type=TenantType.CLIENT))
+    with pytest.raises(HTTPException) as exc:
+        await manager.soft_delete_request(str(record.id), payload, user)
+    assert exc.value.status_code == 403
+    manager._get_session_tenant = lambda *_: _async_return(SimpleNamespace(id="tenant-1", tenant_type=TenantType.CLIENT))
+    record.request_status = RequestStatus.CLOSED
+    with pytest.raises(HTTPException) as exc:
+        await manager.soft_delete_request(str(record.id), payload, user)
+    assert exc.value.status_code == 403
+    record.request_status = RequestStatus.DRAFT
+    await manager.soft_delete_request(str(record.id), payload, user)
+    assert record.deleted_at is not None
+
+
+@pytest.mark.anyio
+async def test_publish_update_rejects_request_after_start():
+    manager = object.__new__(RequestManager)
+    record = _make_request_record(request_status=RequestStatus.SUBMITTED, requested_start_at=datetime.utcnow() - timedelta(minutes=1))
+    manager._get_request_or_404 = lambda *_: _async_return(record)
+    manager._can_view_request = lambda *_: _async_return(True)
+    manager._assert_request_write_access = lambda *_: _async_return(None)
+    manager._sync_request_runtime_state = lambda *_: _async_return(record)
+    with pytest.raises(HTTPException) as exc:
+        await manager.publish_request_update(str(record.id), RequestPublishUpdatePayload(), SimpleNamespace(role="client_admin"))
+    assert "once work has started" in exc.value.detail

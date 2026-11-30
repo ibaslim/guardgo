@@ -36,6 +36,10 @@ class SignupManager:
             raise HTTPException(status_code=422, detail="Invalid email format")
 
         # Check for existing username or email
+        existing_user = await engine.find_one(
+            db_user_account, (db_user_account.username == username) | (db_user_account.email == email))
+        if existing_user:
+            raise HTTPException(status_code=400, detail="Username or email already exists")
         existing_email = await engine.find_one(db_user_account, db_user_account.email == email)
         if existing_email:
             raise HTTPException(status_code=400, detail="Email already used, try with a different one")

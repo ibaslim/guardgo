@@ -245,6 +245,8 @@ class RequestShiftManager:
                 "roster_due_at": record.get("roster_due_at"),
                 "created_from_revision": int(record.get("created_from_revision") or 0),
                 "cancel_reason": record.get("cancel_reason"),
+                "cancelled_at": record.get("cancelled_at"),
+                "cancelled_by_role": record.get("cancelled_by_role"),
                 "reduction_reason": record.get("reduction_reason"),
                 "created_at": record.get("created_at"),
                 "updated_at": record.get("updated_at"),
@@ -269,6 +271,8 @@ class RequestShiftManager:
             "roster_due_at": record.roster_due_at,
             "created_from_revision": int(record.created_from_revision or 0),
             "cancel_reason": record.cancel_reason,
+            "cancelled_at": getattr(record, "cancelled_at", None),
+            "cancelled_by_role": getattr(record, "cancelled_by_role", None),
             "reduction_reason": record.reduction_reason,
             "created_at": record.created_at,
             "updated_at": record.updated_at,
@@ -1594,6 +1598,9 @@ class RequestShiftManager:
         if isinstance(request_record, str):
             request_record = await request_manager._get_request_or_404(request_record)
 
+        if request_record.request_status == RequestStatus.CANCELLED:
+            return {"shift_count": 0, "slot_count": 0}
+
         assignments = await request_manager._get_assignments_for_request(str(request_record.id))
         committed_assignments = [
             assignment for assignment in assignments if getattr(assignment, "assignment_status", None) in _COMMITTED_ASSIGNMENT_STATUSES
@@ -1762,7 +1769,9 @@ class RequestShiftManager:
         shift_record.slots_checked_in = len(checked_in_slots)
         shift_record.slots_completed = len(completed_slots)
         shift_record.client_action_required = bool(client_action_slots)
-        if in_progress_slots:
+        if shift_record.instance_status == ShiftInstanceStatus.CANCELLED:
+            pass
+        elif in_progress_slots:
             shift_record.instance_status = ShiftInstanceStatus.IN_PROGRESS
         elif completed_slots and len(completed_slots) >= len(staffed_slots) and staffed_slots:
             shift_record.instance_status = ShiftInstanceStatus.COMPLETED
@@ -3665,6 +3674,104 @@ class RequestShiftManager:
             "schedule": self._serialize_schedule(template_record, generated_shift_count=generated_count),
         }
 
+    @staticmethod
+    def _pending_arrival_slot_query() -> Dict[str, Any]:
+        return {
+            "slot_status": ShiftSlotStatus.CLIENT_CONFIRMATION_PENDING.value,
+            "arrived_at": {"$ne": None},
+            "client_confirmed_at": None,
+            "started_at": None,
+        }
+
+    @staticmethod
+    def _pending_arrival_shift_query(now: datetime) -> Dict[str, Any]:
+        return {
+            "instance_status": {"$nin": [ShiftInstanceStatus.CANCELLED.value, ShiftInstanceStatus.EXPIRED.value, ShiftInstanceStatus.COMPLETED.value]},
+            "shift_end_at_utc": {"$gt": now},
+        }
+
+    @classmethod
+    def _is_pending_arrival(cls, slot: Any, shift: Any, now: datetime) -> bool:
+        def value(record, key):
+            result = record.get(key) if isinstance(record, dict) else getattr(record, key, None)
+            return getattr(result, "value", result)
+
+        conditions = cls._pending_arrival_slot_query()
+        shift_conditions = cls._pending_arrival_shift_query(now)
+        return (
+            value(slot, "slot_status") == conditions["slot_status"]
+            and value(slot, "arrived_at") is not None
+            and value(slot, "client_confirmed_at") is None
+            and value(slot, "started_at") is None
+            and value(shift, "instance_status") not in shift_conditions["instance_status"]["$nin"]
+            and value(shift, "shift_end_at_utc") is not None
+            and value(shift, "shift_end_at_utc") > shift_conditions["shift_end_at_utc"]["$gt"]
+        )
+
+    async def list_pending_arrivals(
+        self, current_user, page: int = 1, rows: int = 20, request_id: str = "", shift_id: str = "",
+    ) -> Dict[str, Any]:
+        request_manager = RequestManager.get_instance()
+        role = request_manager._role_value(current_user)
+        query = self._pending_arrival_slot_query()
+        if not request_manager._is_platform_write_role(role):
+            if role != "client_admin":
+                raise HTTPException(status_code=403, detail="Access forbidden")
+            tenant = await request_manager._get_session_tenant(current_user)
+            if tenant.tenant_type != TenantType.CLIENT:
+                raise HTTPException(status_code=403, detail="Access forbidden")
+            query["client_tenant_id"] = str(tenant.id)
+        if request_id:
+            query["request_id"] = request_id
+        if shift_id:
+            query["shift_instance_id"] = shift_id
+
+        slots = await self._engine.get_collection(ShiftSlotRecord).find(query).sort(
+            [("arrived_at", 1), ("_id", 1)]
+        ).to_list(length=None)
+        def object_ids(values):
+            return [ObjectId(value) for value in set(values) if ObjectId.is_valid(value)]
+
+        shift_ids = object_ids([str(slot.get("shift_instance_id") or "") for slot in slots])
+        request_ids = object_ids([str(slot.get("request_id") or "") for slot in slots])
+        now = self._utc_now()
+        shift_docs = await self._engine.get_collection(ShiftInstanceRecord).find({
+            "_id": {"$in": shift_ids}, **self._pending_arrival_shift_query(now),
+        }).to_list(length=None)
+        request_docs = await self._engine.get_collection(ClientRequestRecord).find({
+            "_id": {"$in": request_ids}, "deleted_at": None,
+            "request_status": {"$ne": RequestStatus.CANCELLED.value},
+        }).to_list(length=None)
+        shifts = {str(doc["_id"]): doc for doc in shift_docs}
+        requests = {str(doc["_id"]): doc for doc in request_docs}
+        pending = [slot for slot in slots if str(slot.get("request_id")) in requests
+                   and str(slot.get("shift_instance_id")) in shifts
+                   and self._is_pending_arrival(slot, shifts[str(slot["shift_instance_id"])], now)]
+        total = len(pending)
+        selected = pending[(page - 1) * rows:page * rows]
+        serialized = await self._serialize_slots_with_guard_labels(selected)
+        slot_ids = [slot["id"] for slot in serialized]
+        events = await self._engine.get_collection(ShiftAttendanceEventRecord).find({
+            "shift_slot_id": {"$in": slot_ids}, "event_type": ShiftAttendanceEventType.ARRIVED.value,
+        }).sort("timestamp", -1).to_list(length=None)
+        distances: Dict[str, Any] = {}
+        for event in events:
+            distances.setdefault(str(event.get("shift_slot_id")), event.get("distance_meters"))
+        items = []
+        for slot in serialized:
+            shift = shifts[str(slot["shift_instance_id"])]
+            request = requests[str(slot["request_id"])]
+            items.append({
+                "slot_id": slot["id"], "slot_number": slot["slot_number"], "slot_status": slot["slot_status"],
+                "arrived_at": slot["arrived_at"], "distance_meters": distances.get(slot["id"]),
+                "assigned_guard_tenant_id": slot["assigned_guard_tenant_id"], "assigned_guard_name": slot["assigned_guard_name"],
+                "shift_id": str(shift["_id"]), "shift_start_at_utc": shift.get("shift_start_at_utc"),
+                "shift_end_at_utc": shift.get("shift_end_at_utc"), "shift_date_local": shift.get("shift_date_local"),
+                "timezone": shift.get("timezone"), "request_id": slot["request_id"],
+                "request_title": request.get("title"), "site_name": (request.get("site_snapshot") or {}).get("site_name"),
+            })
+        return {"items": items, "total": total, "page": page, "rows": rows}
+
     async def list_shifts(
         self,
         current_user,
@@ -4013,6 +4120,8 @@ class RequestShiftManager:
         shift_record = await self._get_shift_or_404(slot_record.shift_instance_id)
         request_manager = RequestManager.get_instance()
         request_record = await request_manager._get_request_or_404(slot_record.request_id)
+        if request_record.request_status == RequestStatus.CANCELLED:
+            raise HTTPException(status_code=409, detail="This request has been cancelled")
         schedule_record = await self._get_schedule_template_or_404(shift_record.schedule_template_id)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         if shift_record.shift_start_at_utc <= now:
@@ -4285,6 +4394,8 @@ class RequestShiftManager:
         shift_record = await self._get_shift_or_404(slot_record.shift_instance_id)
         request_manager = RequestManager.get_instance()
         request_record = await request_manager._get_request_or_404(slot_record.request_id)
+        if request_record.request_status == RequestStatus.CANCELLED:
+            raise HTTPException(status_code=409, detail="This request has been cancelled")
         schedule_record = await self._get_schedule_template_or_404(shift_record.schedule_template_id)
         self._assert_shift_checkin_window_is_open(
             shift_record,
@@ -4351,21 +4462,20 @@ class RequestShiftManager:
             source_module="requests",
             action_url=f"/dashboard/requests?shift={shift_record.id}",
             action_label="Review shift",
-            metadata={"request_id": str(request_record.id), "shift_id": str(shift_record.id), "slot_id": str(slot_record.id)},
+            metadata={"request_id": str(request_record.id), "shift_id": str(shift_record.id), "slot_id": str(slot_record.id), "push_foreground": True},
         )
         return await self.get_shift_slot_by_id(slot_id=str(slot_record.id), current_user=current_user)
 
     async def confirm_shift_slot_arrival(self, slot_id: str, payload: ShiftSlotClientConfirmPayload, current_user) -> Dict[str, Any]:
         slot_record = await self._get_shift_slot_or_404(slot_id)
         shift_record = await self._get_shift_or_404(slot_record.shift_instance_id)
-        self._assert_shift_has_not_ended(shift_record, action="confirm arrival")
         request_manager = RequestManager.get_instance()
         request_record = await request_manager._get_request_or_404(slot_record.request_id)
         await self._assert_client_slot_action_access(request_record, current_user)
-        if slot_record.arrived_at is None:
-            raise HTTPException(status_code=409, detail="Guard must check in before client confirmation")
-        if slot_record.started_at is not None:
-            raise HTTPException(status_code=409, detail="This shift slot has already started")
+        if request_record.request_status == RequestStatus.CANCELLED:
+            raise HTTPException(status_code=409, detail="This request has been cancelled")
+        if not self._is_pending_arrival(slot_record, shift_record, self._utc_now()):
+            raise HTTPException(status_code=409, detail="This shift slot is not awaiting arrival confirmation")
 
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         slot_record.client_confirmed_at = slot_record.client_confirmed_at or now
@@ -4397,6 +4507,11 @@ class RequestShiftManager:
                 action_label="Open slot",
                 metadata={"request_id": str(request_record.id), "shift_id": str(shift_record.id), "slot_id": str(slot_record.id)},
             )
+            await NotificationManager.get_instance().publish_realtime_event_to_tenant_users(
+                slot_record.assigned_guard_tenant_id,
+                "request-updated",
+                {"request_id": str(request_record.id), "reason": "arrival_confirmed", "changed_fields": ["client_confirmed_at"]},
+            )
         return await self.get_shift_slot_by_id(slot_id=str(slot_record.id), current_user=current_user)
 
     async def start_shift_slot(self, slot_id: str, payload: ShiftSlotStartPayload, current_user) -> Dict[str, Any]:
@@ -4412,6 +4527,8 @@ class RequestShiftManager:
         now = self._utc_now()
         request_manager = RequestManager.get_instance()
         request_record = await request_manager._get_request_or_404(slot_record.request_id)
+        if request_record.request_status == RequestStatus.CANCELLED:
+            raise HTTPException(status_code=409, detail="This request has been cancelled")
         if slot_record.arrived_at is None:
             raise HTTPException(status_code=409, detail="Guard must check in before starting the shift")
         if slot_record.started_at is not None:

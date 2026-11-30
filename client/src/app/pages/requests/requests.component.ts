@@ -6,8 +6,8 @@ import { ActivatedRoute, Router } from '@angular/router';
 import { Subscription, forkJoin, interval } from 'rxjs';
 import { PusherRealtimeService } from '../../services/notifications/pusher-realtime.service';
 
-import { ButtonComponent } from '../../components/button/button.component';
-import { CardComponent } from '../../components/card/card.component';
+import { ButtonComponent } from '../../components/button';
+import { CardComponent } from '../../components/card';
 import { DrawerActionRowComponent } from '../../components/drawer-action-row/drawer-action-row.component';
 import { DrawerTitleBlockComponent } from '../../components/drawer-title-block/drawer-title-block.component';
 import { EventTimelineComponent } from '../../components/event-timeline/event-timeline.component';
@@ -125,6 +125,7 @@ interface ProviderRosterFocusContext {
 interface ClientArrivalFocusContext {
   shift: ShiftInstanceItem;
   slot: ShiftSlotItem;
+  distanceMeters?: number | null;
 }
 
 type PricingRequestContext = Pick<
@@ -319,6 +320,10 @@ export class RequestsComponent implements OnInit, OnDestroy {
   guardShiftFocus: GuardShiftFocusContext | null = null;
   providerRosterFocus: ProviderRosterFocusContext | null = null;
   clientArrivalFocus: ClientArrivalFocusContext | null = null;
+  clientArrivalFocuses: ClientArrivalFocusContext[] = [];
+  clientArrivalTotal = 0;
+  clientArrivalPage = 1;
+  readonly clientArrivalRows = 20;
   selectedShiftLeaveTarget: ShiftSlotItem | null = null;
   selectedShiftGuardLeaves: ShiftGuardLeaveItem[] = [];
   selectedShiftGuardLeaveReviewTarget: ShiftGuardLeaveItem | null = null;
@@ -1088,6 +1093,18 @@ export class RequestsComponent implements OnInit, OnDestroy {
       this.pusherRealtime.notificationEvents$.subscribe((event) => {
         const source = String(event?.source_module || '').trim().toLowerCase();
         if (source === 'requests' || source === 'leaves') {
+          if (source === 'requests' && event.event_type === 'created' && this.isGuardAdmin) {
+            this.loadShiftCalendar(this.shiftCalendarMonthAnchor, { silent: true, suppressError: true });
+          }
+          if (source === 'requests' && event.event_type === 'created' && this.isClientAdmin) {
+            this.refreshClientArrivalFocus({ silent: true, suppressError: true });
+          }
+          this.requestRealtimeRefresh();
+        }
+      }),
+      this.pusherRealtime.requestUpdates$.subscribe((event) => {
+        if (event?.reason === 'arrival_confirmed') {
+          if (this.isGuardAdmin) this.refreshGuardShiftFocus({ silent: true, suppressError: true });
           this.requestRealtimeRefresh();
         }
       }),
@@ -2918,14 +2935,13 @@ export class RequestsComponent implements OnInit, OnDestroy {
 
     const picked = samples[Math.floor(Math.random() * samples.length)];
 
-    const today = new Date();
-    const startDate = new Date(today);
-    startDate.setDate(today.getDate() + 7);
-    startDate.setHours(18, 0, 0, 0);
-    const endDate = new Date(startDate);
-    endDate.setHours(startDate.getHours() + 2, 0, 0, 0);
-    const expiryDate = new Date(startDate);
-    expiryDate.setHours(startDate.getHours() - 2, 0, 0, 0);
+    // Relative to now: respond within 6 hours, start in 7 hours, end in 8 hours.
+    // Adding whole hours means the date rolls to tomorrow when the time passes midnight.
+    const now = new Date();
+    const hoursFromNow = (hours: number) => new Date(now.getTime() + hours * 60 * 60 * 1000);
+    const startDate = hoursFromNow(7);
+    const endDate = hoursFromNow(8);
+    const expiryDate = hoursFromNow(6);
 
     this.requestForm = {
       ...this.requestForm,
@@ -5232,7 +5248,8 @@ export class RequestsComponent implements OnInit, OnDestroy {
   }
 
   canSoftDeleteRequest(item: ClientRequestItem): boolean {
-    return this.isPlatformAdmin && ['draft', 'cancelled', 'closed'].includes(item.request_status);
+    return (this.isClientAdmin && item.request_status === 'draft')
+      || (this.isPlatformAdmin && ['draft', 'cancelled', 'closed'].includes(item.request_status));
   }
 
   canManageRequestSchedule(item: ClientRequestItem | null): boolean {
@@ -5299,7 +5316,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
   canPublishUpdate(item: ClientRequestItem): boolean {
     return (this.isClientAdmin || this.isPlatformAdmin)
       && ['submitted', 'assigned'].includes(item.request_status)
-      && item.staffing_status !== 'expired';
+      && (!item.requested_start_at || new Date(item.requested_start_at).getTime() > Date.now());
   }
 
   canRequestAdditionalCoverage(item: ClientRequestItem): boolean {
@@ -5624,8 +5641,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
     return 'A guard has already checked in on site. Confirm the arrival here so the shift can move forward without delay.';
   }
 
-  openClientArrivalFocusDetails(): void {
-    const focus = this.clientArrivalFocus;
+  openClientArrivalFocusDetails(focus: ClientArrivalFocusContext): void {
     if (!focus) {
       return;
     }
@@ -5633,8 +5649,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
     this.openShiftSlotById(focus.slot.id);
   }
 
-  openClientArrivalFocusConfirm(): void {
-    const focus = this.clientArrivalFocus;
+  openClientArrivalFocusConfirm(focus: ClientArrivalFocusContext): void {
     if (!focus) {
       return;
     }
@@ -5681,6 +5696,12 @@ export class RequestsComponent implements OnInit, OnDestroy {
       return 'border-gray-200 bg-white text-gray-900 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100';
     }
     return 'border-gray-100 bg-white text-gray-900 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-100';
+  }
+
+  getShiftCancellationLabel(shift: ShiftInstanceItem): string {
+    if (shift.cancelled_by_role === 'client_admin') return 'Cancelled by client';
+    if (shift.cancelled_by_role) return 'Cancelled by platform';
+    return 'Cancelled';
   }
 
   getShiftCalendarCountLabel(day: ShiftCalendarDayCell): string {
@@ -6136,6 +6157,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
 
   canConfirmShiftSlotArrival(slot: ShiftSlotItem | null): boolean {
     return this.canConfirmShiftArrivals
+      && String(slot?.slot_status || '') === 'client_confirmation_pending'
       && Boolean(slot?.arrived_at)
       && !slot?.client_confirmed_at
       && !slot?.started_at;
@@ -6143,6 +6165,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
 
   canStartShiftSlot(slot: ShiftSlotItem | null): boolean {
     return this.canManageShiftAttendance
+      && !['cancelled', 'completed'].includes(String(slot?.slot_status || ''))
       && Boolean(slot?.arrived_at)
       && !slot?.started_at
       && (Boolean(slot?.client_confirmed_at) || this.isPlatformAdmin);
@@ -7600,35 +7623,50 @@ export class RequestsComponent implements OnInit, OnDestroy {
   private refreshClientArrivalFocus(options?: { silent?: boolean; suppressError?: boolean }): void {
     if (!this.isClientAdmin || !this.canViewShifts) {
       this.clientArrivalFocus = null;
+      this.clientArrivalFocuses = [];
+      this.clientArrivalTotal = 0;
       return;
     }
 
     const silent = Boolean(options?.silent);
     const suppressError = Boolean(options?.suppressError);
-    const dateFrom = new Date();
-    dateFrom.setDate(dateFrom.getDate() - 1);
-
-    this.requestService.listShifts(
-      1,
-      12,
-      '',
-      '',
-      this.formatDateInput(dateFrom),
-      '',
+    this.requestService.listPendingShiftArrivals(
+      this.clientArrivalPage, this.clientArrivalRows, '', '',
       {
-        loadingScope: this.guardShiftFocusScope,
+        loadingScope: this.clientArrivalFocusScope,
         loadingMode: silent ? 'silent' : undefined,
       },
     ).subscribe({
       next: (response) => {
-        const now = Date.now();
-        const candidates = (response.items || [])
-          .filter((item) => !['completed', 'cancelled', 'expired'].includes(String(item.instance_status || '')))
-          .sort((left, right) => this.rankShiftForJob(left, now) - this.rankShiftForJob(right, now));
-        this.resolveClientArrivalFocusFromCandidates(candidates, 0);
+        this.clientArrivalTotal = response.total;
+        if (!response.items.length && response.total > 0 && this.clientArrivalPage > 1) {
+          this.clientArrivalPage = Math.ceil(response.total / this.clientArrivalRows);
+          this.refreshClientArrivalFocus(options);
+          return;
+        }
+        this.clientArrivalFocuses = response.items.map((item) => ({
+          distanceMeters: item.distance_meters,
+          shift: {
+            id: item.shift_id, request_id: item.request_id, request_title: item.request_title,
+            site_name: item.site_name, client_tenant_id: this.currentTenantId, schedule_template_id: '',
+            shift_date_local: item.shift_date_local, shift_start_at_utc: item.shift_start_at_utc,
+            shift_end_at_utc: item.shift_end_at_utc, timezone: item.timezone,
+            instance_status: 'staffed', slots_required: 0, slots_staffed: 0, slots_checked_in: 0,
+            slots_completed: 0, client_action_required: true,
+          },
+          slot: {
+            id: item.slot_id, shift_instance_id: item.shift_id, request_id: item.request_id,
+            client_tenant_id: this.currentTenantId, slot_number: item.slot_number,
+            assigned_guard_tenant_id: item.assigned_guard_tenant_id, assigned_guard_name: item.assigned_guard_name,
+            slot_status: item.slot_status, arrived_at: item.arrived_at, created_at: '', updated_at: '',
+          },
+        }));
+        this.clientArrivalFocus = this.clientArrivalFocuses[0] || null;
       },
       error: (error) => {
         this.clientArrivalFocus = null;
+        this.clientArrivalFocuses = [];
+        this.clientArrivalTotal = 0;
         if (!suppressError) {
           this.notification.show(error?.error?.detail || 'Failed to load waiting arrival confirmations', 'fail', 5000);
         }
@@ -7636,37 +7674,10 @@ export class RequestsComponent implements OnInit, OnDestroy {
     });
   }
 
-  private resolveClientArrivalFocusFromCandidates(candidates: ShiftInstanceItem[], index: number): void {
-    if (!this.isClientAdmin) {
-      this.clientArrivalFocus = null;
-      return;
-    }
-    if (index >= candidates.length) {
-      this.clientArrivalFocus = null;
-      return;
-    }
-
-    const candidate = candidates[index];
-    this.requestService.getShift(candidate.id, { loadingMode: 'silent' }).subscribe({
-      next: (response) => {
-        const waitingSlot = (response.slots || []).find((item) =>
-          String(item.slot_status || '') === 'client_confirmation_pending'
-          || (Boolean(item.arrived_at) && !item.client_confirmed_at && !item.started_at),
-        );
-        if (waitingSlot) {
-          this.ensureShiftRequestSummaries([response.shift]);
-          this.clientArrivalFocus = {
-            shift: response.shift,
-            slot: waitingSlot,
-          };
-          return;
-        }
-        this.resolveClientArrivalFocusFromCandidates(candidates, index + 1);
-      },
-      error: () => {
-        this.resolveClientArrivalFocusFromCandidates(candidates, index + 1);
-      },
-    });
+  changeClientArrivalPage(page: number): void {
+    if (page < 1 || (page - 1) * this.clientArrivalRows >= this.clientArrivalTotal) return;
+    this.clientArrivalPage = page;
+    this.refreshClientArrivalFocus();
   }
 
   private findCachedShiftById(shiftId: string): ShiftInstanceItem | null {
