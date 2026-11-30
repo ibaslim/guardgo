@@ -39,6 +39,7 @@ from orion.services.mongo_manager.shared_model.db_request_model import (
     ShiftGuardLeaveStatus,
     ShiftCoverageSourceType,
     ShiftInstanceRecord,
+    ShiftInstanceStatus,
     ShiftSlotCheckInPayload,
     ShiftSlotCheckOutPayload,
     ShiftSlotClientConfirmPayload,
@@ -706,7 +707,52 @@ def _stub_notifications(monkeypatch):
         async def create_for_platform_admin_users(self, **kwargs):
             return None
 
+        async def publish_realtime_event_to_tenant_users(self, *args, **kwargs):
+            return None
+
     monkeypatch.setattr(NotificationManager, "get_instance", staticmethod(lambda: FakeNotificationManager()))
+
+
+@pytest.mark.anyio
+async def test_cancelled_shift_remains_cancelled_when_progress_is_refreshed():
+    manager = object.__new__(RequestShiftManager)
+    manager._engine = FakeEngine()
+    shift = ShiftInstanceRecord(
+        request_id="request", client_tenant_id="client", schedule_template_id="schedule",
+        shift_date_local="2026-11-19", shift_start_at_utc=datetime.utcnow(),
+        shift_end_at_utc=datetime.utcnow() + timedelta(hours=1), timezone="UTC",
+        instance_status=ShiftInstanceStatus.CANCELLED, cancelled_by_role="client_admin",
+        cancelled_at=datetime.utcnow(),
+    )
+    await manager._refresh_shift_progress(shift)
+    assert shift.instance_status == ShiftInstanceStatus.CANCELLED
+    serialized = manager._serialize_shift(shift)
+    assert serialized["cancelled_by_role"] == "client_admin"
+    assert serialized["cancelled_at"] == shift.cancelled_at
+
+
+@pytest.mark.anyio
+async def test_guard_can_still_see_cancelled_shift_via_assigned_slot(monkeypatch):
+    engine = FakeEngine()
+    request = _make_request(request_status=RequestStatus.CANCELLED)
+    shift_id = ObjectId()
+    engine.shift_slots = [ShiftSlotRecord(
+        shift_instance_id=str(shift_id), request_id=str(request.id), client_tenant_id=request.client_tenant_id,
+        slot_number=1, assigned_guard_tenant_id="guard-1", slot_status=ShiftSlotStatus.CANCELLED,
+    )]
+    manager = object.__new__(RequestShiftManager)
+    manager._engine = engine
+    monkeypatch.setattr(
+        "orion.api.interactive.request_shift_manager.request_shift_manager.RequestManager.get_instance",
+        lambda: _fake_request_manager(request, engine=engine),
+    )
+    async def visible_requests(_ids):
+        return {str(request.id)}
+    manager._non_deleted_request_ids = visible_requests
+    visible = await manager._visible_shift_ids_for_user(
+        SimpleNamespace(username="guard", role="guard_admin", tenant_uuid="guard-1"),
+    )
+    assert visible == {str(shift_id)}
 
 
 @pytest.mark.anyio
@@ -1254,6 +1300,39 @@ async def test_sync_shift_slots_for_request_allows_implicit_attendance_shift_aft
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("action", ["check_in", "confirm", "start"])
+async def test_cancelled_request_rejects_stale_attendance_actions(monkeypatch, action):
+    manager = object.__new__(RequestShiftManager)
+    slot = SimpleNamespace(request_id="request", shift_instance_id="shift", assigned_guard_tenant_id="guard", slot_status=ShiftSlotStatus.RESERVED, arrived_at=datetime.utcnow(), started_at=None, client_confirmed_at=datetime.utcnow())
+    shift = SimpleNamespace(schedule_template_id="schedule")
+    request = _make_request(request_status=RequestStatus.CANCELLED)
+
+    async def value(result):
+        return result
+
+    manager._get_shift_slot_or_404 = lambda *_: value(slot)
+    manager._assert_guard_slot_action_access = lambda *_: value((False, None))
+    manager._get_shift_or_404 = lambda *_: value(shift)
+    manager._get_schedule_template_or_404 = lambda *_: value(SimpleNamespace())
+    manager._assert_shift_start_window_is_open = lambda *_args, **_kwargs: None
+    manager._assert_shift_has_not_ended = lambda *_args, **_kwargs: None
+    manager._assert_client_slot_action_access = lambda *_: value((False, None))
+    monkeypatch.setattr(
+        "orion.api.interactive.request_shift_manager.request_shift_manager.RequestManager.get_instance",
+        lambda: SimpleNamespace(_get_request_or_404=lambda *_: value(request)),
+    )
+    with pytest.raises(HTTPException) as exc:
+        if action == "check_in":
+            await manager.check_in_shift_slot("slot", ShiftSlotCheckInPayload(latitude=0, longitude=0), None)
+        elif action == "confirm":
+            await manager.confirm_shift_slot_arrival("slot", ShiftSlotClientConfirmPayload(), None)
+        else:
+            await manager.start_shift_slot("slot", ShiftSlotStartPayload(), None)
+    assert exc.value.status_code == 409
+    assert "cancelled" in exc.value.detail
+
+
+@pytest.mark.anyio
 async def test_check_in_shift_slot_uses_actor_timezone_for_system_generated_shift(monkeypatch):
     _stub_notifications(monkeypatch)
     engine = FakeEngine()
@@ -1633,6 +1712,7 @@ async def test_shift_slot_attendance_flow_updates_slot_shift_and_events(monkeypa
 @pytest.mark.anyio
 async def test_shift_slot_attendance_flow_emits_notifications_after_confirmation(monkeypatch):
     tenant_notifications: list[dict] = []
+    realtime_events = []
 
     class FakeNotificationManager:
         async def create_for_tenant_admin_users(self, **kwargs):
@@ -1641,6 +1721,9 @@ async def test_shift_slot_attendance_flow_emits_notifications_after_confirmation
 
         async def create_for_platform_admin_users(self, **kwargs):
             return None
+
+        async def publish_realtime_event_to_tenant_users(self, tenant_id, event_name, payload):
+            realtime_events.append((tenant_id, event_name, payload))
 
     monkeypatch.setattr(NotificationManager, "get_instance", staticmethod(lambda: FakeNotificationManager()))
 
@@ -1714,7 +1797,12 @@ async def test_shift_slot_attendance_flow_emits_notifications_after_confirmation
 
     titles = [str(item.get("title") or "") for item in tenant_notifications]
     assert "Guard arrived on site" in titles
+    arrived = next(item for item in tenant_notifications if item.get("title") == "Guard arrived on site")
+    assert arrived["metadata"]["push_foreground"] is True
     assert "Arrival confirmed" in titles
+    assert realtime_events == [("guard-direct-1", "request-updated", {
+        "request_id": str(request_record.id), "reason": "arrival_confirmed", "changed_fields": ["client_confirmed_at"],
+    })]
     assert "Shift started" in titles
     assert "Shift checked out" in titles
 

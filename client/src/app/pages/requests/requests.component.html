@@ -209,7 +209,10 @@
     [containerClass]="'rounded-xl border border-emerald-200 bg-white shadow-sm dark:border-emerald-900/40 dark:bg-gray-900'"
     [bodyClass]="'p-4 sm:p-5'"
   >
-    <div *ngIf="clientArrivalFocus as focus; else emptyClientArrivalFocusState" class="space-y-5">
+    <div *ngIf="clientArrivalFocuses.length; else emptyClientArrivalFocusState" class="space-y-5">
+      <div class="text-lg font-semibold text-gray-900 dark:text-gray-100">{{ clientArrivalTotal }} arrival{{ clientArrivalTotal === 1 ? '' : 's' }} waiting for confirmation</div>
+      <div *ngFor="let focus of clientArrivalFocuses" class="space-y-5 border-t border-gray-200 pt-4 dark:border-gray-700">
+      <p class="text-sm text-gray-600 dark:text-gray-300">{{ focus.slot.assigned_guard_name || 'Assigned guard' }} · Checked in {{ formatShiftDateTime(focus.slot.arrived_at, focus.shift) }}<span *ngIf="focus.distanceMeters != null"> · {{ focus.distanceMeters | number:'1.0-1' }} m from site</span></p>
       <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
         <div class="min-w-0 flex-1 space-y-2">
           <div class="text-xs font-semibold uppercase tracking-[0.18em] text-emerald-700 dark:text-emerald-300">Arrival Confirmation Waiting</div>
@@ -251,8 +254,14 @@
       </div>
 
       <div class="flex flex-wrap gap-3">
-        <app-button label="Open Arrival Details" type="secondary" (pressed)="openClientArrivalFocusDetails()"></app-button>
-        <app-button label="Confirm Arrival" type="primary" (pressed)="openClientArrivalFocusConfirm()"></app-button>
+        <app-button label="Open Arrival Details" type="secondary" (pressed)="openClientArrivalFocusDetails(focus)"></app-button>
+        <app-button label="Confirm Arrival" type="primary" (pressed)="openClientArrivalFocusConfirm(focus)"></app-button>
+      </div>
+      </div>
+      <div *ngIf="clientArrivalTotal > clientArrivalRows" class="flex items-center gap-3">
+        <app-button label="Previous" type="secondary" [disabled]="clientArrivalPage <= 1" (pressed)="changeClientArrivalPage(clientArrivalPage - 1)"></app-button>
+        <span class="text-sm">Page {{ clientArrivalPage }}</span>
+        <app-button label="Next" type="secondary" [disabled]="clientArrivalPage * clientArrivalRows >= clientArrivalTotal" (pressed)="changeClientArrivalPage(clientArrivalPage + 1)"></app-button>
       </div>
     </div>
 
@@ -566,9 +575,11 @@
                       *ngFor="let shift of day.shifts | slice:0:2; trackBy: trackByShiftId"
                       type="button"
                       class="block w-full rounded-md border border-gray-200 bg-white/80 px-2.5 py-2 text-left text-xs text-gray-700 transition hover:border-blue-300 hover:text-blue-700 dark:border-gray-700 dark:bg-gray-900/80 dark:text-gray-200 dark:hover:border-blue-800 dark:hover:text-blue-300"
+                      [ngClass]="shift.instance_status === 'cancelled' ? '!border-red-400 !bg-red-50 !text-red-800 dark:!bg-red-950/40 dark:!text-red-200' : ''"
                       (click)="openShiftDetails(shift); $event.stopPropagation()"
                     >
                       <div class="break-words font-semibold">{{ getShiftRequestTitle(shift) }}</div>
+                      <div *ngIf="shift.instance_status === 'cancelled'" class="mt-1 font-semibold text-red-700">{{ getShiftCancellationLabel(shift) }}</div>
                       <div class="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
                         {{ formatShiftDateTime(shift.shift_start_at_utc, shift) }}
                       </div>
@@ -2409,6 +2420,14 @@
 
     <div drawer-body *ngIf="selectedShift as shift" class="space-y-5">
       <app-banner
+        *ngIf="shift.cancelled_at || shift.instance_status === 'cancelled'"
+        tone="warning"
+        [showIcon]="false"
+        [message]="getShiftCancellationLabel(shift) + (shift.cancelled_at ? ' on ' + formatBackendDateTime(shift.cancelled_at) : '') + (shift.cancel_reason ? '. Reason: ' + shift.cancel_reason : '')"
+        [containerClass]="'rounded-md px-4 py-3'"
+        [bodyClass]="'text-sm'"
+      ></app-banner>
+      <app-banner
         *ngIf="shift.client_action_required"
         tone="warning"
         [showIcon]="false"
@@ -3424,7 +3443,7 @@
           <app-summary-metric-card
             label="Schedule"
             [value]="request.requested_start_at
-              ? (formatRequestDateTime(request.requested_start_at, request) + (request.requested_end_at ? ' to ' + formatRequestDateTime(request.requested_end_at, request) : ''))
+              ? (formatServiceWindowDateTime(request.requested_start_at) + (request.requested_end_at ? ' to ' + formatServiceWindowDateTime(request.requested_end_at) : ''))
               : 'Not scheduled'"
           ></app-summary-metric-card>
           <app-summary-metric-card

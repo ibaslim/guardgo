@@ -205,6 +205,43 @@ async def test_guard_checkin_reminder_only_targets_slots_in_final_five_minutes(m
 
 
 @pytest.mark.anyio
+async def test_client_arrival_confirmation_reminder_foreground(monkeypatch):
+    slot = {"_id": "slot-1", "client_tenant_id": "client-1", "shift_instance_id": "shift-1", "request_id": "req-1"}
+    sent = []
+
+    class Collection:
+        def find(self, query):
+            assert query["slot_status"] == ShiftSlotStatus.CLIENT_CONFIRMATION_PENDING.value
+            return _FakeCursor([slot])
+
+    class Notifications:
+        async def create_for_tenant_admin_users(self, **kwargs):
+            sent.append(kwargs)
+
+    manager = object.__new__(request_shift_maintenance_manager)
+    manager._engine = SimpleNamespace(get_collection=lambda _model: Collection())
+
+    async def notification_exists(**_kwargs):
+        return False
+
+    async def request_title(_request_id):
+        return "Security"
+
+    monkeypatch.setattr(manager, "_notification_exists", notification_exists)
+    monkeypatch.setattr(manager, "_request_title", request_title)
+    monkeypatch.setattr(
+        "orion.management.managers.request_shift_maintenance_manager.NotificationManager.get_instance",
+        lambda: Notifications(),
+    )
+
+    assert await manager._send_client_arrival_confirmation_reminders() == 1
+    assert sent[0]["tenant_id"] == "client-1"
+    assert sent[0]["title"] == "Arrival confirmation pending"
+    assert sent[0]["metadata"]["reminder_type"] == "client_arrival_confirmation_due"
+    assert sent[0]["metadata"]["push_foreground"] is True
+
+
+@pytest.mark.anyio
 async def test_sync_advance_request_invoices_only_counts_live_long_term_requests(monkeypatch):
     engine = _FakeEngine(
         shift_docs=[],
@@ -263,3 +300,32 @@ async def test_sync_advance_request_invoices_only_counts_live_long_term_requests
 
     assert synced_count == 1
     assert synced == [("req-long", "system", "weekly_advance")]
+
+
+@pytest.mark.asyncio
+async def test_expire_due_requests_runs_runtime_sync_and_isolates_failures(monkeypatch):
+    good_id = ObjectId()
+    bad_id = ObjectId()
+    seen = []
+
+    class Collection:
+        def find(self, query):
+            assert query['request_expires_at']['$lte'] <= datetime.utcnow()
+            assert query['staffing_status']['$ne'] == 'expired'
+            return _FakeCursor([{'_id': bad_id}, {'_id': good_id}])
+
+    class Manager:
+        async def _get_request_or_404(self, request_id):
+            if request_id == str(bad_id):
+                raise ValueError('unavailable')
+            return request_id
+
+        async def _sync_request_runtime_state(self, record):
+            seen.append(record)
+
+    manager = object.__new__(request_shift_maintenance_manager)
+    manager._engine = SimpleNamespace(get_collection=lambda _model: Collection())
+    monkeypatch.setattr('orion.management.managers.request_shift_maintenance_manager.RequestManager.get_instance', lambda: Manager())
+
+    assert await manager._expire_due_requests() == 1
+    assert seen == [str(good_id)]
