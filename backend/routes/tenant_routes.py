@@ -594,6 +594,7 @@ async def invite_guard_for_service_provider(
         "  - `page` *(integer, default: 1)*: Page number.\n"
         "  - `rows` *(integer, default: 20)*: Page size.\n"
         "  - `status` *(string, optional)*: Filter guards by tenant status, such as `active` or `pending_activation`.\n\n"
+        "  - `rows` *(integer, default: 20)*: Page size.\n\n"
         "### Output\n"
         "- Paginated list of guard records with profile details, license status, and operational coverage."
     ),
